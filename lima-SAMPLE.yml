@@ -1,0 +1,191 @@
+vmType: vz
+vmOpts:
+    vz:
+        rosetta:
+            enabled: true
+            binfmt: true
+images:
+    - location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img"
+      arch: "aarch64"
+    - location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img"
+      arch: "x86_64"
+memory: 20GiB
+cpus: 6
+disk: 40GiB
+mounts:
+# bind mount
+    -
+        location: "/full/path/to/project/root"
+        mountPoint: /workspace
+        writable: true
+    # Read-only overlays
+    # Agent can read but not write to these directories.
+    -
+        location: "/full/path/to/project/root"
+        mountPoint: /workspace/data
+        writable: false
+portForwards:
+    # Set the ports you want exposed/mapped to the host
+    -
+        guestPortRange:
+            - 8000
+            - 8020
+        hostPortRange:
+            - 8000
+            - 8020
+    -
+        guestPort: 3000
+        hostPort: 3000
+# networks:
+#     - lima: shared   # requires socket_vmnet; not needed since all access is via portForwards
+provision:
+    # Idempotent scripts run at startup - edit as required
+    -
+        mode: system
+        script: |
+            #!/bin/bash
+            set -e
+            apt-get update -qq
+            apt-get install -y ca-certificates curl gnupg lsb-release git openjdk-17-jdk libatomic1
+            # Docker — official repo required for docker-compose-plugin
+            if ! command -v docker &>/dev/null; then
+                install -m 0755 -d /etc/apt/keyrings
+                curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+                    -o /etc/apt/keyrings/docker.asc
+                chmod a+r /etc/apt/keyrings/docker.asc
+                echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | tee /etc/apt/sources.list.d/docker.list > /dev/null
+                apt-get update -qq
+                apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+            fi
+            # Node.js 22 (matches app/.nvmrc)
+            if ! command -v node &>/dev/null; then
+                curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+                apt-get install -y nodejs
+            fi
+            DOCKER_USER=$(awk -F: '$6 ~ /^\/home\//' /etc/passwd | grep -v 'nologin\|false' | cut -d: -f1 | head -1)
+            [ -n "$DOCKER_USER" ] && usermod -aG docker "$DOCKER_USER" || true
+            systemctl enable docker && systemctl start docker || true
+            # Set JAVA_HOME system-wide (idempotent)
+            grep -q JAVA_HOME /etc/environment || \
+                echo "JAVA_HOME=$(dirname $(dirname $(readlink -f $(which java))))" >> /etc/environment
+            # pnpm via GitHub releases — immune to the npm registry block
+            if ! command -v pnpm &>/dev/null; then
+                PNPM_VER=$(curl -fsSL https://api.github.com/repos/pnpm/pnpm/releases/latest \
+                    | grep -o '"tag_name": "v[^"]*"' | grep -o 'v[^"]*' | tr -d 'v')
+                curl -fsSL "https://github.com/pnpm/pnpm/releases/download/v${PNPM_VER}/pnpm-linux-x64.tar.gz" \
+                    | tar -xz -C /usr/local/bin
+            fi
+            # ignore-scripts globally — prevents postinstall exfiltration (mirrors app/.npmrc)
+            npm config set ignore-scripts true --global
+            # Lock root account and remove the default user from sudo/wheel
+            passwd -l root
+            LIMA_USER=$(awk -F: '$6 ~ /^\/home\//' /etc/passwd | grep -v 'nologin\|false' | cut -d: -f1 | head -1)
+            [ -n "$LIMA_USER" ] && deluser "$LIMA_USER" sudo 2>/dev/null || true
+            [ -n "$LIMA_USER" ] && deluser "$LIMA_USER" wheel 2>/dev/null || true
+            # Flush systemd-logind's cached session (it holds stale groups) and
+            # restart sshd so Lima's ControlMaster is re-established fresh.
+            # The provision script runs locally on the VM so both are safe here.
+            loginctl terminate-user "$LIMA_USER" 2>/dev/null || true
+            systemctl restart ssh
+    -
+        mode: system
+        script: |
+            #!/bin/bash
+            # Drop traffic to typical host-only/private ranges from the VM
+            iptables -I OUTPUT -d 192.168.0.0/16 -j DROP || true
+            iptables -I OUTPUT -d 10.0.0.0/8 -j DROP || true
+            # Allow loopback and Docker bridge
+            iptables -I OUTPUT -d 127.0.0.0/8 -j ACCEPT || true
+            iptables -I OUTPUT -d 172.16.0.0/12 -j ACCEPT || true
+            # Allow Lima VZ virtual network (192.168.5.0/24) — Lima's usernet places
+            # the host at 192.168.5.2; without this, the VM's SSH responses are dropped
+            # by the 192.168.0.0/16 rule above, silently breaking Lima's control channel.
+            # -I always inserts at chain position 1, so this last insertion becomes the
+            # highest-priority rule and takes precedence over the 192.168.0.0/16 DROP.
+            iptables -I OUTPUT -d 192.168.5.0/24 -j ACCEPT || true
+    -
+        mode: system
+        script: |
+            #!/bin/bash
+            # Block public npm registries — idempotent: skip if already present.
+            if ! grep -q 'NPM BLOCK' /etc/hosts; then
+            cat >> /etc/hosts << 'HOSTS'
+
+            # ===== NPM BLOCK - IPv4 =====
+            0.0.0.0 registry.npmjs.org
+            0.0.0.0 registry.yarnpkg.com
+            0.0.0.0 skimdb.npmjs.com
+            0.0.0.0 registry.npmmirror.com
+            0.0.0.0 r.cnpmjs.org
+            0.0.0.0 mirrors.cloud.tencent.com
+            0.0.0.0 repo.huaweicloud.com
+            0.0.0.0 registry.nodejitsu.com
+            0.0.0.0 registry.mirror.cqupt.edu.cn
+            0.0.0.0 registry.npmjs.eu
+            0.0.0.0 registry.node-modules.io
+            0.0.0.0 registry.js.ipfs.io
+            0.0.0.0 npm.strongloop.com
+
+            # ===== NPM BLOCK - IPv6 =====
+            ::1 registry.npmjs.org
+            ::1 registry.yarnpkg.com
+            ::1 skimdb.npmjs.com
+            ::1 registry.npmmirror.com
+            ::1 r.cnpmjs.org
+            ::1 mirrors.cloud.tencent.com
+            ::1 repo.huaweicloud.com
+            ::1 registry.nodejitsu.com
+            ::1 registry.mirror.cqupt.edu.cn
+            ::1 registry.npmjs.eu
+            ::1 registry.node-modules.io
+            ::1 registry.js.ipfs.io
+            ::1 npm.strongloop.com
+            HOSTS
+            fi
+    -
+        mode: system
+        script: |
+            #!/bin/bash
+            # Gracefully stop the compose stack before Lima shuts down.
+            # The ExecStart script checks whether any containers are actually
+            # running first — if the stack was never started (or already down),
+            # docker compose ps returns no output and we skip the down entirely.
+            cat > /usr/local/bin/compose-predown.sh << 'EOF'
+            #!/bin/bash
+            if docker compose -f /workspace/docker-compose.yml ps --quiet 2>/dev/null | grep -q .; then
+                echo "Stopping docker compose stack..."
+                docker compose -f /workspace/docker-compose.yml down --timeout 30
+            else
+                echo "No running compose services — skipping down."
+            fi
+            EOF
+            chmod +x /usr/local/bin/compose-predown.sh
+
+            cat > /etc/systemd/system/docker-compose-predown.service << 'EOF'
+            [Unit]
+            Description=Graceful docker compose stop before Lima shutdown
+            DefaultDependencies=no
+            Before=shutdown.target reboot.target halt.target
+
+            [Service]
+            Type=oneshot
+            ExecStart=/usr/local/bin/compose-predown.sh
+            RemainAfterExit=yes
+
+            [Install]
+            WantedBy=shutdown.target reboot.target halt.target
+            EOF
+            systemctl enable docker-compose-predown.service
+    -
+        mode: system
+        script: |
+            cat > /etc/profile.d/npm-guard.sh << 'EOF'
+            npm() {
+                if [[ "$1" == "install" || "$1" == "ci" ]]; then
+                    echo "Use pnpm instead: pnpm $*" >&2; return 1
+                fi
+                command npm "$@"
+            }
+            export -f npm
+            EOF
+            chmod +x /etc/profile.d/npm-guard.sh
